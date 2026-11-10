@@ -30,6 +30,7 @@ dependencies = [
 test = ["pytest"]
 from_source = [
   "bricks2marble[tf]",
+  "hidten[tensorflow]>=1.0.0",
   "tensorflow[and-cuda]>=2.17,<2.21",
   "numpy",
   "biopython",

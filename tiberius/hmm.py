@@ -1,5 +1,22 @@
 from bricks2marble.tf import AnnotationHMM
 from hidten import HMMMode
+from hidten.tf import TFTransitioner
+
+
+def _require_hidten_activation_api() -> None:
+    """Raise if the installed hidten predates version 1.0.0.
+
+    bricks2marble builds the restrictive HMM with log-probability
+    transitions and sets `activation` on the transitioner. Older hidten
+    versions ignore that attribute and build a wrong transition matrix
+    without any error, so the reprediction would delete genes instead of
+    repairing them."""
+    if not hasattr(TFTransitioner, "activation_start"):
+        raise RuntimeError(
+            "The spliced-stop reprediction needs hidten >= 1.0.0, but the "
+            "installed hidten lacks the transitioner activation API. Update "
+            "hidten or run with --no_spliced_stop_reprediction."
+        )
 
 
 class HMMBlock(AnnotationHMM):
@@ -14,6 +31,8 @@ class HMMBlock(AnnotationHMM):
         initial_ir_len: int = 10000,
         no_spliced_stop: bool = False,
     ) -> None:
+        if no_spliced_stop:
+            _require_hidten_activation_api()
         self.mode = mode
         self.parallel = parallel
         self.training = training

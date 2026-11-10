@@ -138,7 +138,7 @@ If TensorFlow is *not* installed beforehand, `pip install .[from_source]` instal
 
 The following Python libraries are required and installed with `pip install .[from_source]`:
 
-- hidten[tensorflow]
+- hidten[tensorflow]>=1.0.0
 - bricks2marble[tf]
 - numpy
 - tensorflow[and-cuda]>=2.17

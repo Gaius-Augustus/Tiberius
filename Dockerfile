@@ -71,7 +71,7 @@ ENV PATH=${PATH}:/opt/Augustus/bin/
 RUN cd        /opt      && \
     git      clone https://github.com/Gaius-Augustus/Tiberius && \
     cd Tiberius && \
-    python3 -m pip install --no-deps bricks2marble hidten && \
+    python3 -m pip install --no-deps bricks2marble "hidten>=1.0.0" && \
     python3 -m pip install . numpy pydantic biopython requests "packaging>=23.0" pandas && \
     chmod +x tiberius.py && \
     chmod +x tiberius/*py

@@ -4,7 +4,7 @@
 # Class handling the prediction and evaluation for a single species
 # ==============================================================
 
-import sys, json, os, sys, time
+import sys, json, os, sys
 import numpy as np
 import tensorflow as tf
 import tensorflow.keras as keras
@@ -269,38 +269,29 @@ class PredictionGTF:
             fasta: b2m.struct.Fasta
         ) -> tuple[np.ndarray, np.ndarray]:
 
-        timing = os.environ.get("TIBERIUS_SPLICED_STOP_TIMING")
-        t_start = time.perf_counter() if timing else 0.0
-
         nuc = fasta.nuc
 
         # fwd prediction
-        t0 = time.perf_counter() if timing else 0.0
         x_one_hot_fwd = fasta.one_hot(
                 pad_index = 4,
                 repeats = "track" if self.softmask else "omit",
                 N = "track",
                 dtype = np.float32,
             )
-        t1 = time.perf_counter() if timing else 0.0
         lstm_out_fwd = self.lstm_prediction(x_one_hot_fwd)
-        t2 = time.perf_counter() if timing else 0.0
 
         hmm_out_fwd = self.hmm_prediction(
             x_one_hot_fwd, lstm_out_fwd,
         )
-        t3 = time.perf_counter() if timing else 0.0
         if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
             self._patch_spliced_stops(
                 hmm_out_fwd, nuc, x_one_hot_fwd, lstm_out_fwd, strand="+",
                 segments=sequence_segments(fasta),
                 repredicted=repredicted_boundaries(hmm_out_fwd, fasta),
             )
-        t4 = time.perf_counter() if timing else 0.0
         del lstm_out_fwd, x_one_hot_fwd
 
         # bwd prediction
-        t5 = time.perf_counter() if timing else 0.0
         fasta_bwd = fasta.complement()
         x_one_hot_bwd = fasta_bwd.one_hot(
             pad_index = 4,
@@ -309,14 +300,11 @@ class PredictionGTF:
             dtype = np.float32,
         )
         x_one_hot_bwd = x_one_hot_bwd[:, ::-1, :]
-        t6 = time.perf_counter() if timing else 0.0
         lstm_out_bwd = self.lstm_prediction(x_one_hot_bwd)
-        t7 = time.perf_counter() if timing else 0.0
 
         hmm_out_bwd = self.hmm_prediction(
             x_one_hot_bwd, lstm_out_bwd,
         )
-        t8 = time.perf_counter() if timing else 0.0
 
         hmm_out_bwd = hmm_out_bwd[:,::-1]
         if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
@@ -326,26 +314,13 @@ class PredictionGTF:
                 segments=sequence_segments(fasta),
                 repredicted=repredicted_boundaries(hmm_out_bwd, fasta),
             )
-        t9 = time.perf_counter() if timing else 0.0
         del lstm_out_bwd, x_one_hot_bwd
-        if timing:
-            print(
-                f"[predict-timing] fasta_N={fasta.N} T={fasta.T} "
-                f"| fwd: oh={(t1-t0):.2f}s lstm={(t2-t1):.2f}s "
-                f"hmm={(t3-t2):.2f}s nss={(t4-t3):.2f}s "
-                f"| bwd: oh={(t6-t5):.2f}s lstm={(t7-t6):.2f}s "
-                f"hmm={(t8-t7):.2f}s nss={(t9-t8):.2f}s "
-                f"| total={(t9-t_start):.2f}s",
-                file=sys.stderr,
-            )
         return hmm_out_fwd, hmm_out_bwd
 
     def repredict_function(
             self,
             fasta: b2m.struct.Fasta
         ) -> tuple[np.ndarray, np.ndarray]:
-        timing = os.environ.get("TIBERIUS_SPLICED_STOP_TIMING")
-        t_start = time.perf_counter() if timing else 0.0
         nuc = fasta.nuc
 
         # fwd prediction
@@ -402,13 +377,6 @@ class PredictionGTF:
                 )
             del lstm_out_bwd, x_one_hot_bwd
             hmm_out_bwd_expand[indices_bwd] = hmm_out_bwd
-        if timing:
-            print(
-                f"[repredict-timing] fasta_N={fasta.N} T={fasta.T} "
-                f"n_fwd={indices_fwd.size} n_bwd={indices_bwd.size} "
-                f"total={(time.perf_counter()-t_start):.2f}s",
-                file=sys.stderr,
-            )
         return hmm_out_fwd_expand, hmm_out_bwd_expand
 
     def get_predictions(
@@ -629,6 +597,14 @@ class PredictionGTF:
             return None
         return tile
 
+    def _next_nss_tile(self, tile_T: int) -> int | None:
+        """The tile size after `tile_T`, as built by `_prewarm_nss_hmms`:
+        the next power of two, capped at `nss_patch_T_max`. None once the
+        cap is reached."""
+        if tile_T >= self.nss_patch_T_max:
+            return None
+        return min(tile_T * 2, self.nss_patch_T_max)
+
     def _get_nss_hmm(self, tile_T: int):
         """Return a predict_fn for the given tile size, building and
         caching the HMM + compiled @tf.function on first use.
@@ -640,8 +616,6 @@ class PredictionGTF:
         cached = self._nss_predict_cache.get(tile_T)
         if cached is not None:
             return cached
-        timing = os.environ.get("TIBERIUS_SPLICED_STOP_TIMING")
-        t0 = time.perf_counter() if timing else 0.0
         hmm = HMMBlock(
             parallel=compute_parallel_factor(tile_T),
             mode=HMMMode.VITERBI,
@@ -652,19 +626,10 @@ class PredictionGTF:
             initial_ir_len=self.hmm_initial_ir_len,
             no_spliced_stop=True,
         )
-        t1 = time.perf_counter() if timing else 0.0
         hmm.build((self._NSS_BATCH_SIZE, tile_T, self._nss_inp_size))
-        t2 = time.perf_counter() if timing else 0.0
         self._nss_hmm_cache[tile_T] = hmm
 
         lstm_present = bool(self.lstm_model and self.hmm)
-        if timing:
-            print(
-                f"[nss-build] tile={tile_T} ctor={(t1-t0)*1000:.1f}ms "
-                f"build={(t2-t1)*1000:.1f}ms (compile happens on first run)",
-                file=sys.stderr,
-            )
-
         # Instantiate Cast once per tile and capture it in the closure.
         # Previously `Cast()(x)` was called inside the @tf.function body,
         # which created a new Keras layer object every call and tripped
@@ -690,10 +655,9 @@ class PredictionGTF:
         `nss_patch_T_max` and run each predict_fn once with dummy data
         to force the @tf.function trace. All ops that would otherwise
         be added to the TF runtime during the hot inference loop are
-        materialised here instead. If G3 holds, the main pipeline then
-        runs at main-branch speed (no "existence poisoning" from
-        mid-run graph mutation)."""
-        timing = os.environ.get("TIBERIUS_SPLICED_STOP_TIMING")
+        materialised here instead, which keeps the main pipeline at
+        its normal speed: building these graphs mid-run slowed the whole
+        prediction down about threefold."""
         sizes: list[int] = []
         t = self._NSS_MIN_TILE
         while t < self.nss_patch_T_max:
@@ -703,7 +667,6 @@ class PredictionGTF:
             sizes.append(self.nss_patch_T_max)
         inp_channels = 6 if self.softmask else 5
         for tile_T in sizes:
-            tp0 = time.perf_counter() if timing else 0.0
             predict_fn = self._get_nss_hmm(tile_T)
             dummy_x = np.zeros(
                 (self._NSS_BATCH_SIZE, tile_T, inp_channels), dtype=np.float32,
@@ -713,13 +676,6 @@ class PredictionGTF:
                 dtype=np.float32,
             )
             _ = predict_fn(dummy_x, dummy_y)
-            if timing:
-                print(
-                    f"[nss-prewarm] tile={tile_T} "
-                    f"total={(time.perf_counter()-tp0)*1000:.1f}ms",
-                    file=sys.stderr,
-                )
-
     def _run_nss_batched(self, nuc_seq, lstm_predictions, predict_fn):
         """Run `predict_fn` span-by-span (batch=1 each call).
 
@@ -789,19 +745,61 @@ class PredictionGTF:
             bounds.append((chunk_cs, chunk_ce, cs, ce))
         return np.stack(xs), np.stack(ys), bounds
 
+    @staticmethod
+    def _leading_true(mask):
+        """Number of consecutive True values at the start of `mask`."""
+        if mask.size == 0:
+            return 0
+        first_false = int(np.argmin(mask))
+        return mask.size if mask[first_false] else first_false
+
     def _write_chunk_labels(
         self, labels, labels_15, bounds, T, hmm_frame_reversed,
     ):
-        """Overwrite `labels` with the NSS 15-state labels for the
-        transcript portion of each chunk. Flanks are discarded."""
+        """Overwrite `labels` with the NSS 15-state labels of each chunk's
+        transcript. The written range is the span extended over the gene
+        the restrictive HMM decoded around it, as far as the current
+        labels there are intergenic: a start codon moved upstream of the
+        old one is kept, and neighbouring genes stay untouched. Where the
+        decoded gene runs into a neighbouring gene, that side is not
+        extended at all, so the two stay separate. Flanks beyond the gene
+        are discarded.
+
+        Returns one entry per chunk whose decoded gene reaches the chunk
+        edge, so the tile was too small to hold the whole gene:
+        (chunk index, written start, written end, labels before writing).
+        The caller can restore the labels and decode a larger tile.
+        """
+        total_len = labels.size
+        at_edge = []
         for k, (chunk_cs, chunk_ce, tx_s, tx_e) in enumerate(bounds):
             actual_len = chunk_ce - chunk_cs
             chunk_lbl = labels_15[k, :actual_len]
             if hmm_frame_reversed:
                 chunk_lbl = chunk_lbl[::-1]
-            tx_lbl = chunk_lbl[tx_s - chunk_cs:tx_e - chunk_cs]
-            fp = np.arange(tx_s, tx_e)
-            labels[fp // T, fp % T] = tx_lbl
+            rel_s, rel_e = tx_s - chunk_cs, tx_e - chunk_cs
+            fp_chunk = np.arange(chunk_cs, chunk_ce)
+            current = labels[fp_chunk // T, fp_chunk % T]
+            genic = chunk_lbl != 0
+            free = genic & (current == 0)
+            ext_l = self._leading_true(free[:rel_s][::-1])
+            ext_r = self._leading_true(free[rel_e:])
+            # If the decoded gene runs into an existing gene, writing up to
+            # it would leave no intergenic position in between and the two
+            # would be read as one transcript. Do not extend on that side.
+            if ext_l < rel_s and genic[rel_s - ext_l - 1]:
+                ext_l = 0
+            if rel_e + ext_r < actual_len and genic[rel_e + ext_r]:
+                ext_r = 0
+            ws, we = rel_s - ext_l, rel_e + ext_r
+            before = current[ws:we].copy()
+            fp = np.arange(chunk_cs + ws, chunk_cs + we)
+            labels[fp // T, fp % T] = chunk_lbl[ws:we]
+            gene_to_left = bool(genic[0]) and self._leading_true(genic[:rel_s][::-1]) == rel_s
+            gene_to_right = bool(genic[-1]) and self._leading_true(genic[rel_e:]) == actual_len - rel_e
+            if (gene_to_left and chunk_cs > 0) or (gene_to_right and chunk_ce < total_len):
+                at_edge.append((k, chunk_cs + ws, chunk_cs + we, before))
+        return at_edge
 
     def _patch_spliced_stops(
         self, labels, nuc, x_one_hot, lstm_out, strand,
@@ -819,6 +817,12 @@ class PredictionGTF:
         `x_one_hot`/`lstm_out` are in bwd frame (complemented, per-window
         reversed). Set `hmm_frame_reversed=True`.
 
+        The restrictive HMM may move the start codon upstream of the old
+        one, so the labels written back cover the whole decoded gene, not
+        only the old span (see `_write_chunk_labels`). When that gene
+        reaches the chunk edge, the span is decoded again with the next
+        tile size, up to `nss_patch_T_max`.
+
         `segments` and `repredicted` are passed to
         `find_spliced_stop_transcripts`. `segments` lists the flattened
         (start, end) ranges that are contiguous in the genome, so a
@@ -831,20 +835,10 @@ class PredictionGTF:
         """
         if labels is None or labels.size == 0:
             return 0
-        timing = os.environ.get("TIBERIUS_SPLICED_STOP_TIMING")
-        t_entry = time.perf_counter() if timing else 0.0
-        t_scan0 = time.perf_counter() if timing else 0.0
         spans = find_spliced_stop_transcripts(
             labels, nuc, strand=strand, segments=segments, repredicted=repredicted,
         )
-        t_scan = time.perf_counter() - t_scan0 if timing else 0.0
         if not spans:
-            if timing:
-                print(
-                    f"[nss-timing] strand={strand} scan={t_scan*1000:.1f}ms "
-                    f"spans=0 (no work)",
-                    file=sys.stderr,
-                )
             return 0
         N, T = labels.shape
         total_len = N * T
@@ -857,62 +851,30 @@ class PredictionGTF:
                 continue
             bucketed.setdefault(tile_T, []).append(span)
         if not bucketed:
-            if timing:
-                print(
-                    f"[nss-timing] strand={strand} scan={t_scan*1000:.1f}ms "
-                    f"spans={len(spans)} all-too-long",
-                    file=sys.stderr,
-                )
             return 0
         flat_x = x_one_hot.reshape(-1, x_one_hot.shape[-1])
         flat_lstm = lstm_out.reshape(-1, lstm_out.shape[-1])
-        patched = 0
-        t_hmm_get_tot = 0.0
-        t_extract_tot = 0.0
-        t_run_tot = 0.0
-        t_write_tot = 0.0
-        per_tile_log: list[str] = []
-        for tile_T, bucket_spans in bucketed.items():
-            tg0 = time.perf_counter() if timing else 0.0
+        patched = sum(len(bucket) for bucket in bucketed.values())
+        # Smallest tile first. A span whose decoded gene reaches the chunk
+        # edge is queued again for the next tile size, so the loop ends
+        # once every gene fits or the largest tile is reached.
+        while bucketed:
+            tile_T = min(bucketed)
+            bucket_spans = bucketed.pop(tile_T)
             predict_fn = self._get_nss_hmm(tile_T)
-            t0 = time.perf_counter() if timing else 0.0
             cx, cl, bounds = self._extract_tx_chunks(
                 bucket_spans, flat_x, flat_lstm, T, total_len, tile_T,
                 hmm_frame_reversed,
             )
-            t1 = time.perf_counter() if timing else 0.0
             labels_24 = self._run_nss_batched(cx, cl, predict_fn)
             labels_15 = remap_labels_24_to_15(labels_24)
-            t2 = time.perf_counter() if timing else 0.0
-            self._write_chunk_labels(
+            at_edge = self._write_chunk_labels(
                 labels, labels_15, bounds, T, hmm_frame_reversed,
             )
-            t3 = time.perf_counter() if timing else 0.0
-            patched += len(bucket_spans)
-            if timing:
-                t_hmm_get_tot += t0 - tg0
-                t_extract_tot += t1 - t0
-                t_run_tot += t2 - t1
-                t_write_tot += t3 - t2
-                per_tile_log.append(
-                    f"tile={tile_T} n={len(bucket_spans)} "
-                    f"get_hmm={(t0-tg0)*1000:.1f}ms "
-                    f"extract={(t1-t0)*1000:.1f}ms run={(t2-t1)*1000:.1f}ms "
-                    f"write={(t3-t2)*1000:.1f}ms"
-                )
-        if timing:
-            total_patch = time.perf_counter() - t_entry
-            accounted = t_scan + t_hmm_get_tot + t_extract_tot + t_run_tot + t_write_tot
-            print(
-                f"[nss-timing] strand={strand} scan={t_scan*1000:.1f}ms "
-                f"spans={len(spans)} patched={patched} "
-                f"get_hmm={t_hmm_get_tot*1000:.1f}ms "
-                f"extract={t_extract_tot*1000:.1f}ms "
-                f"run={t_run_tot*1000:.1f}ms "
-                f"write={t_write_tot*1000:.1f}ms "
-                f"total={total_patch*1000:.1f}ms "
-                f"unaccounted={(total_patch-accounted)*1000:.1f}ms "
-                f"| {'; '.join(per_tile_log)}",
-                file=sys.stderr,
-            )
+            bigger = self._next_nss_tile(tile_T)
+            if bigger is not None:
+                for k, ws, we, before in at_edge:
+                    fp = np.arange(ws, we)
+                    labels[fp // T, fp % T] = before
+                    bucketed.setdefault(bigger, []).append(bucket_spans[k])
         return patched

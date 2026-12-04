@@ -17,7 +17,6 @@ from tiberius.spliced_stop import (
     repredicted_boundaries,
     sequence_segments,
     window_segments,
-    remap_labels_24_to_15,
 )
 import bricks2marble as b2m
 import math
@@ -628,6 +627,9 @@ class PredictionGTF:
         )
         hmm.build((self._NSS_BATCH_SIZE, tile_T, self._nss_inp_size))
         self._nss_hmm_cache[tile_T] = hmm
+        # Maps the restrictive HMM's states to those of the standard HMM;
+        # the same for every tile size.
+        self._nss_state_map = hmm.state_map()
 
         lstm_present = bool(self.lstm_model and self.hmm)
         # Instantiate Cast once per tile and capture it in the closure.
@@ -867,7 +869,7 @@ class PredictionGTF:
                 hmm_frame_reversed,
             )
             labels_24 = self._run_nss_batched(cx, cl, predict_fn)
-            labels_15 = remap_labels_24_to_15(labels_24)
+            labels_15 = self._nss_state_map[labels_24]
             at_edge = self._write_chunk_labels(
                 labels, labels_15, bounds, T, hmm_frame_reversed,
             )

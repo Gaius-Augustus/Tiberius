@@ -1,8 +1,8 @@
-"""Tests for the transcript-centric spliced-stop detector and 24->15 remap.
+"""Tests for the transcript-centric spliced-stop detector.
 
 The detector operates on 15-state Tiberius HMM output (flattened across
-windows); the remap folds the 24-state restrictive-HMM output back to 15
-states for downstream code.
+windows). The restrictive HMM's 24 states are mapped back to these with
+bricks2marble's state map.
 """
 
 import numpy as np
@@ -11,11 +11,9 @@ import pytest
 pytest.importorskip("bricks2marble")
 
 from tiberius.spliced_stop import (
-    STATE_REMAP_24_TO_15,
     STOP_CODON_CODES,
     TranscriptSpan,
     find_spliced_stop_transcripts,
-    remap_labels_24_to_15,
     repredicted_boundaries,
     sequence_segments,
     window_segments,
@@ -35,25 +33,16 @@ def _row(nuc_str: str) -> np.ndarray:
     return np.array([code[c] for c in nuc_str], dtype=np.int8)
 
 
-def test_remap_24_to_15_covers_all_states():
-    assert STATE_REMAP_24_TO_15.shape == (24,)
-    assert STATE_REMAP_24_TO_15.min() == 0
-    assert STATE_REMAP_24_TO_15.max() == 14
-    # IR, Start, Stop are fixed points by convention.
-    assert STATE_REMAP_24_TO_15[0] == 0    # IR
-    assert STATE_REMAP_24_TO_15[10] == 7   # Start
-    assert STATE_REMAP_24_TO_15[23] == 14  # Stop
-
-
-def test_remap_vectorized():
-    # 24-state indices: 0=IR 1=I0 4=I3 7=E0 8=E1 10=Start 14=EI3 23=Stop
-    labels_24 = np.array([[0, 10, 7, 23], [1, 4, 8, 14]], dtype=np.int32)
-    out = remap_labels_24_to_15(labels_24)
-    assert out.shape == labels_24.shape
-    # row 0: IR, Start, E0, Stop -> 0, 7, 4, 14
-    np.testing.assert_array_equal(out[0], [0, 7, 4, 14])
-    # row 1: I0, I3->I0, E1, EI3->EI2 -> 1, 1, 5, 10
-    np.testing.assert_array_equal(out[1], [1, 1, 5, 10])
+def test_spliced_stop_state_map_maps_onto_standard_states():
+    # Tiberius maps the restrictive HMM's output back to the standard
+    # states with this map (via AnnotationHMM.state_map()).
+    from bricks2marble.struct.spliced_stop import state_map
+    m = state_map(isc=1)
+    assert m.shape == (24,)
+    assert m.min() == 0 and m.max() == 14
+    assert m[0] == 0     # IR
+    assert m[10] == 7    # Start
+    assert m[23] == 14   # Stop
 
 
 def test_stop_codon_codes_match_kmer_encoding():

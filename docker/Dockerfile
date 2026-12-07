@@ -4,9 +4,14 @@ FROM nvcr.io/nvidia/tensorflow:25.02-tf2-py3
 # the Paludamentum evidence pipeline (miniprot, HISAT2, StringTie,
 # TransDecoder, ...) are in Paludamentum's own image.
 #
-# Build from the root of a Tiberius checkout; the image holds exactly that
-# checkout (COPY, see .dockerignore), tagged with its version:
-#   docker build -t gaiusaugustus/tiberius:<version> .
+# The image is built from the checked-out source tree, so it holds exactly
+# the commit it is built from (COPY, see .dockerignore). Build context is the
+# repository root:
+#   docker/build_push.sh                      # build + push, tag from pyproject
+#   docker build -f docker/Dockerfile -t gaiusaugustus/tiberius:<version> .
+#
+# The AMD (ROCm) variant is docker/Dockerfile.rocm, built with
+# docker/build_push_rocm.sh.
 
 USER root
 
@@ -27,7 +32,7 @@ RUN python3 -m pip install --no-cache-dir "keras==3.15.1"
 # packages are installed without dependencies and the rest explicitly.
 # numpy, pandas, requests, rich and pyyaml are the versions of the NGC base.
 RUN python3 -m pip install --no-cache-dir --no-deps \
-        "bricks2marble==0.1.1" \
+        "bricks2marble==0.2.0" \
         "hidten==1.0.0" && \
     python3 -m pip install --no-cache-dir \
         "numpy==1.26.4" \
@@ -47,6 +52,11 @@ RUN cd /opt/Tiberius && \
 
 ENV PATH=${PATH}:/opt/Tiberius/tiberius/
 ENV PATH=${PATH}:/opt/Tiberius/
+
+# The commit the image was built from (set by docker/build_push*.sh).
+ARG TIBERIUS_GIT_COMMIT=unknown
+LABEL org.opencontainers.image.source="https://github.com/Gaius-Augustus/Tiberius" \
+      org.opencontainers.image.revision="${TIBERIUS_GIT_COMMIT}"
 
 # Fail the build if the NGC TensorFlow/CUDA stack was modified (see top of file)
 # or Tiberius does not start

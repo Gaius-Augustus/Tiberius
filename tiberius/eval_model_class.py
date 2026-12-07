@@ -12,6 +12,12 @@ from tensorflow.keras.models import Model
 from tiberius.models import (custom_cce_f1_loss, lstm_model, Cast)
 from hidten import HMMMode
 from tiberius.hmm import HMMBlock
+from tiberius.spliced_stop import (
+    find_spliced_stop_transcripts,
+    repredicted_boundaries,
+    sequence_segments,
+    window_segments,
+)
 import bricks2marble as b2m
 import math
 
@@ -45,7 +51,8 @@ class PredictionGTF:
                  hmm_factor=None,
                  annot_path='', genome_path='', genome=None, softmask=False,
                  parallel_factor=1,
-                 lstm_cfg='',):
+                 lstm_cfg='',
+                 spliced_stop_reprediction=True,):
         """
         Arguments:
             - model_path (str): Path to the main model file that includes a HMM layer.
@@ -67,6 +74,7 @@ class PredictionGTF:
             - softmask (bool): Whether to use softmasking.
             - parallel_factor (int): The parallel factor used for Viterbi.
             - lstm_cfg (str): path to lstm cfg to load weights instead of the whole model
+            - spliced_stop_reprediction (bool): Re-predict transcripts with spliced stops using the restrictive HMM.
         """
         self.model_path = model_path
         self.model_path_old = model_path_old
@@ -97,6 +105,19 @@ class PredictionGTF:
         self.parallel_factor = parallel_factor
         self.lstm_model = None
         self.inp_size = 15
+        self.gene_pred_hmm_layer_nss = None
+        # Re-predict transcripts whose standard-HMM output contains a
+        # spliced stop, using the restrictive (no_spliced_stop=True) HMM
+        # instead of discarding them in the post-filter. Translation
+        # table 1 only. We build one HMM per distinct tile length (a
+        # power of two) on demand, so memory tracks the longest span
+        # actually seen, not a worst-case `seq_len`. Spans longer than
+        # `nss_patch_T_max` are left for the end-of-pipeline filter.
+        self.spliced_stop_reprediction = spliced_stop_reprediction
+        self.nss_patch_T_max = None
+        self._nss_inp_size = 15
+        self._nss_hmm_cache: dict = {}
+        self._nss_predict_cache: dict = {}
 
 
     def load_model(self, summary=True):
@@ -200,6 +221,9 @@ class PredictionGTF:
             print(f"Running gene pred hmm layer with parallel factor {self.gene_pred_hmm_layer.parallel_factor}", file=sys.stderr)
             self.gene_pred_hmm_layer.cell.recurrent_init()
         self.inp_size = self.lstm_model.output_shape[-1]
+        if self.hmm and self.spliced_stop_reprediction:
+            self.build_nss_hmm(inp_size=self.inp_size)
+            self._prewarm_nss_hmms()
         if summary:
             self.lstm_model.summary()
 
@@ -214,6 +238,9 @@ class PredictionGTF:
         if self.adapted_batch_size != old_adapted_batch_size:
             self.parallel_factor = compute_parallel_factor(adapted_chunksize)
             self.make_default_hmm(self.inp_size)
+            # Deliberately NOT rebuilding NSS HMMs here: they don't depend on
+            # `adapted_batch_size` (built at `_NSS_BATCH_SIZE=1`), and we
+            # want to preserve the pre-warmed cache from `load_model`.
 
 
     def load_clamsa_data(self, clamsa_prefix, seq_names, strand='', chunk_len=None, pad=False):
@@ -241,6 +268,8 @@ class PredictionGTF:
             fasta: b2m.struct.Fasta
         ) -> tuple[np.ndarray, np.ndarray]:
 
+        nuc = fasta.nuc
+
         # fwd prediction
         x_one_hot_fwd = fasta.one_hot(
                 pad_index = 4,
@@ -253,6 +282,13 @@ class PredictionGTF:
         hmm_out_fwd = self.hmm_prediction(
             x_one_hot_fwd, lstm_out_fwd,
         )
+        if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
+            self._patch_spliced_stops(
+                hmm_out_fwd, nuc, x_one_hot_fwd, lstm_out_fwd, strand="+",
+                segments=sequence_segments(fasta),
+                repredicted=repredicted_boundaries(hmm_out_fwd, fasta),
+            )
+        del lstm_out_fwd, x_one_hot_fwd
 
         # bwd prediction
         fasta_bwd = fasta.complement()
@@ -270,12 +306,22 @@ class PredictionGTF:
         )
 
         hmm_out_bwd = hmm_out_bwd[:,::-1]
+        if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
+            self._patch_spliced_stops(
+                hmm_out_bwd, nuc, x_one_hot_bwd, lstm_out_bwd, strand="-",
+                hmm_frame_reversed=True,
+                segments=sequence_segments(fasta),
+                repredicted=repredicted_boundaries(hmm_out_bwd, fasta),
+            )
+        del lstm_out_bwd, x_one_hot_bwd
         return hmm_out_fwd, hmm_out_bwd
 
     def repredict_function(
             self,
             fasta: b2m.struct.Fasta
         ) -> tuple[np.ndarray, np.ndarray]:
+        nuc = fasta.nuc
+
         # fwd prediction
         indices_fwd = np.where(np.isin(fasta.evidence[:,0], [0, 2]))[0]
         hmm_out_fwd_expand = np.empty((fasta.N, fasta.T), dtype=np.int32)
@@ -292,6 +338,13 @@ class PredictionGTF:
             hmm_out_fwd = self.hmm_prediction(
                 x_one_hot_fwd, lstm_out_fwd,
             )
+            if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
+                self._patch_spliced_stops(
+                    hmm_out_fwd, nuc[indices_fwd],
+                    x_one_hot_fwd, lstm_out_fwd, strand="+",
+                    segments=window_segments(nuc[indices_fwd]),
+                )
+            del lstm_out_fwd, x_one_hot_fwd
             hmm_out_fwd_expand[indices_fwd] = hmm_out_fwd
 
 
@@ -314,6 +367,14 @@ class PredictionGTF:
             )
 
             hmm_out_bwd = hmm_out_bwd[:,::-1]
+            if self.spliced_stop_reprediction and self.gene_pred_hmm_layer_nss is not None:
+                self._patch_spliced_stops(
+                    hmm_out_bwd, nuc[indices_bwd],
+                    x_one_hot_bwd, lstm_out_bwd, strand="-",
+                    hmm_frame_reversed=True,
+                    segments=window_segments(nuc[indices_bwd]),
+                )
+            del lstm_out_bwd, x_one_hot_bwd
             hmm_out_bwd_expand[indices_bwd] = hmm_out_bwd
         return hmm_out_fwd_expand, hmm_out_bwd_expand
 
@@ -484,3 +545,338 @@ class PredictionGTF:
             initial_ir_len=self.hmm_initial_ir_len,
         )
         self.gene_pred_hmm_layer.build((self.adapted_batch_size, self.seq_len, inp_size))
+
+    _NSS_MIN_TILE = 1 << 14   # 16384; smallest tile we ever build
+    _NSS_BATCH_SIZE = 1       # HMM build shape; actual call batch is dynamic
+                              # (calls go through a compiled @tf.function).
+
+    def build_nss_hmm(self, inp_size=15):
+        """Set up on-demand build infrastructure for the restrictive
+        (no_spliced_stop=True) HMM used to re-predict transcripts whose
+        standard-HMM output contains a spliced stop.
+
+        We don't build an HMM here. Instead we reserve a per-tile cache:
+        each span routes to the smallest power-of-two tile that leaves
+        room for flank, and the matching HMM is built on first use (see
+        `_get_nss_hmm`). This keeps memory proportional to the longest
+        span actually seen rather than a worst-case `seq_len`.
+
+        Spans > `nss_patch_T_max = seq_len` are left for the
+        end-of-pipeline inframe-stop filter.
+
+        The earlier implementation built a second HMM at full `seq_len`
+        as a fallback. That path produced garbage output (a periodic
+        ``[intron, ~907][IR, ~19]`` pattern consistent with a
+        parallel-Viterbi stitching artifact in the 24-state transition
+        structure at full seq_len) and never fixed the inframe stops it
+        was meant to; the tiled approach avoids that path.
+
+        Only supported for translation table 1.
+        """
+        self.nss_patch_T_max = self.seq_len
+        self._nss_inp_size = inp_size
+        self._nss_hmm_cache = {}
+        self._nss_predict_cache = {}
+        # Sentinel: non-None marks NSS reprediction as enabled for the
+        # various `if self.gene_pred_hmm_layer_nss is not None` guards.
+        self.gene_pred_hmm_layer_nss = self
+
+    def _choose_nss_tile(self, span_len: int) -> int | None:
+        """Smallest power-of-two tile that fits `span_len` plus some
+        flank, capped at `self.nss_patch_T_max`. Returns None if the
+        span is too long to repredict."""
+        target = max(self._NSS_MIN_TILE, int(span_len * 1.1))
+        tile = 1 << max(target - 1, 0).bit_length()
+        if tile > self.nss_patch_T_max:
+            # Cap at the exact max rather than falling to the next
+            # power of two above seq_len, so we don't skip spans that
+            # fit inside `seq_len` just because they'd round up.
+            tile = self.nss_patch_T_max
+        if span_len > tile:
+            return None
+        return tile
+
+    def _next_nss_tile(self, tile_T: int) -> int | None:
+        """The tile size after `tile_T`, as built by `_prewarm_nss_hmms`:
+        the next power of two, capped at `nss_patch_T_max`. None once the
+        cap is reached."""
+        if tile_T >= self.nss_patch_T_max:
+            return None
+        return min(tile_T * 2, self.nss_patch_T_max)
+
+    def _get_nss_hmm(self, tile_T: int):
+        """Return a predict_fn for the given tile size, building and
+        caching the HMM + compiled @tf.function on first use.
+
+        Expected to be called from `_prewarm_nss_hmms` at load time, so
+        no on-the-fly graph construction happens inside the hot
+        prediction loop. Lazy construction mid-run was observed to
+        poison the main pipeline's throughput on GPU."""
+        cached = self._nss_predict_cache.get(tile_T)
+        if cached is not None:
+            return cached
+        hmm = HMMBlock(
+            parallel=compute_parallel_factor(tile_T),
+            mode=HMMMode.VITERBI,
+            training=False,
+            emitter_epsilon=self.hmm_emitter_epsilon,
+            initial_exon_len=self.hmm_initial_exon_len,
+            initial_intron_len=self.hmm_initial_intron_len,
+            initial_ir_len=self.hmm_initial_ir_len,
+            no_spliced_stop=True,
+        )
+        hmm.build((self._NSS_BATCH_SIZE, tile_T, self._nss_inp_size))
+        self._nss_hmm_cache[tile_T] = hmm
+        # Maps the restrictive HMM's states to those of the standard HMM;
+        # the same for every tile size.
+        self._nss_state_map = hmm.state_map()
+
+        lstm_present = bool(self.lstm_model and self.hmm)
+        # Instantiate Cast once per tile and capture it in the closure.
+        # Previously `Cast()(x)` was called inside the @tf.function body,
+        # which created a new Keras layer object every call and tripped
+        # TF's retrace heuristic ("5 out of the last 5 calls triggered
+        # retracing" warnings at startup).
+        cast_layer = Cast() if lstm_present else None
+
+        @tf.function
+        def predict(x, y_lstm):
+            if lstm_present:
+                nuc = cast_layer(x)
+                return hmm(y_lstm, nuc)
+            nuc = tf.cast(x[:, :, :5], tf.float32)
+            return hmm(y_lstm, nuc)
+
+        self._nss_predict_cache[tile_T] = predict
+        return predict
+
+    def _prewarm_nss_hmms(self):
+        """Build + compile every NSS tile size we might encounter, upfront.
+
+        We iterate powers of two from `_NSS_MIN_TILE` up to
+        `nss_patch_T_max` and run each predict_fn once with dummy data
+        to force the @tf.function trace. All ops that would otherwise
+        be added to the TF runtime during the hot inference loop are
+        materialised here instead, which keeps the main pipeline at
+        its normal speed: building these graphs mid-run slowed the whole
+        prediction down about threefold."""
+        sizes: list[int] = []
+        t = self._NSS_MIN_TILE
+        while t < self.nss_patch_T_max:
+            sizes.append(t)
+            t *= 2
+        if self.nss_patch_T_max not in sizes:
+            sizes.append(self.nss_patch_T_max)
+        inp_channels = 6 if self.softmask else 5
+        for tile_T in sizes:
+            predict_fn = self._get_nss_hmm(tile_T)
+            dummy_x = np.zeros(
+                (self._NSS_BATCH_SIZE, tile_T, inp_channels), dtype=np.float32,
+            )
+            dummy_y = np.zeros(
+                (self._NSS_BATCH_SIZE, tile_T, self._nss_inp_size),
+                dtype=np.float32,
+            )
+            _ = predict_fn(dummy_x, dummy_y)
+    def _run_nss_batched(self, nuc_seq, lstm_predictions, predict_fn):
+        """Run `predict_fn` span-by-span (batch=1 each call).
+
+        The HMM is built for `_NSS_BATCH_SIZE=1`; running one span at a time
+        keeps the call shape consistent with the build shape and avoids any
+        per-batch-size buffer issues inside HMMBlock. `predict_fn` is a
+        compiled @tf.function (see `_get_nss_hmm`) that is traced per tile
+        size in `_prewarm_nss_hmms`, so the call shape (1, tile_T, C) must
+        match the prewarmed one to avoid retracing.
+        """
+        out = []
+        for i in range(nuc_seq.shape[0]):
+            x_i = nuc_seq[i : i + 1]           # (1, T, C)
+            y_i = lstm_predictions[i : i + 1]  # (1, T, 15)
+            yi = predict_fn(x_i, y_i).numpy()
+            # HMM may return (1, T), (1, T, 1), or (T,); normalize to (1, T).
+            yi = np.squeeze(yi)
+            if yi.ndim == 1:
+                yi = yi[np.newaxis, :]
+            out.append(yi)
+        return np.concatenate(out, axis=0)
+
+    def _extract_tx_chunks(
+        self, spans, flat_x, flat_lstm, T, total_len, chunk_T,
+        hmm_frame_reversed,
+    ):
+        """Build per-transcript chunks of length `chunk_T` centered on each
+        span, in HMM-input order. For the bwd strand the chunk is reversed
+        (position 0 = highest forward coordinate) so the HMM sees the gene
+        in transcription order.
+
+        Returns:
+            chunk_x:    (K, chunk_T, C)
+            chunk_lstm: (K, chunk_T, 15)
+            bounds:     list of (chunk_cs, chunk_ce, tx_s, tx_e) in
+                        forward coords. chunk_ce - chunk_cs may be less than
+                        chunk_T at a genome edge; the chunk is zero-padded
+                        at the end in those cases.
+        """
+        xs, ys, bounds = [], [], []
+        for span in spans:
+            cs, ce = span.start, span.end
+            center = (cs + ce) // 2
+            chunk_cs = max(0, center - chunk_T // 2)
+            chunk_ce = min(total_len, chunk_cs + chunk_T)
+            chunk_cs = max(0, chunk_ce - chunk_T)
+            actual_len = chunk_ce - chunk_cs
+            if hmm_frame_reversed:
+                fp = np.arange(chunk_ce - 1, chunk_cs - 1, -1)
+                idx = (fp // T) * T + (T - 1 - fp % T)
+            else:
+                idx = np.arange(chunk_cs, chunk_ce)
+            cx = flat_x[idx]
+            cl = flat_lstm[idx]
+            if actual_len < chunk_T:
+                pad = chunk_T - actual_len
+                cx = np.concatenate(
+                    [cx, np.zeros((pad, *cx.shape[1:]), dtype=cx.dtype)],
+                    axis=0,
+                )
+                cl = np.concatenate(
+                    [cl, np.zeros((pad, *cl.shape[1:]), dtype=cl.dtype)],
+                    axis=0,
+                )
+            xs.append(cx)
+            ys.append(cl)
+            bounds.append((chunk_cs, chunk_ce, cs, ce))
+        return np.stack(xs), np.stack(ys), bounds
+
+    @staticmethod
+    def _leading_true(mask):
+        """Number of consecutive True values at the start of `mask`."""
+        if mask.size == 0:
+            return 0
+        first_false = int(np.argmin(mask))
+        return mask.size if mask[first_false] else first_false
+
+    def _write_chunk_labels(
+        self, labels, labels_15, bounds, T, hmm_frame_reversed,
+    ):
+        """Overwrite `labels` with the NSS 15-state labels of each chunk's
+        transcript. The written range is the span extended over the gene
+        the restrictive HMM decoded around it, as far as the current
+        labels there are intergenic: a start codon moved upstream of the
+        old one is kept, and neighbouring genes stay untouched. Where the
+        decoded gene runs into a neighbouring gene, that side is not
+        extended at all, so the two stay separate. Flanks beyond the gene
+        are discarded.
+
+        Returns one entry per chunk whose decoded gene reaches the chunk
+        edge, so the tile was too small to hold the whole gene:
+        (chunk index, written start, written end, labels before writing).
+        The caller can restore the labels and decode a larger tile.
+        """
+        total_len = labels.size
+        at_edge = []
+        for k, (chunk_cs, chunk_ce, tx_s, tx_e) in enumerate(bounds):
+            actual_len = chunk_ce - chunk_cs
+            chunk_lbl = labels_15[k, :actual_len]
+            if hmm_frame_reversed:
+                chunk_lbl = chunk_lbl[::-1]
+            rel_s, rel_e = tx_s - chunk_cs, tx_e - chunk_cs
+            fp_chunk = np.arange(chunk_cs, chunk_ce)
+            current = labels[fp_chunk // T, fp_chunk % T]
+            genic = chunk_lbl != 0
+            free = genic & (current == 0)
+            ext_l = self._leading_true(free[:rel_s][::-1])
+            ext_r = self._leading_true(free[rel_e:])
+            # If the decoded gene runs into an existing gene, writing up to
+            # it would leave no intergenic position in between and the two
+            # would be read as one transcript. Do not extend on that side.
+            if ext_l < rel_s and genic[rel_s - ext_l - 1]:
+                ext_l = 0
+            if rel_e + ext_r < actual_len and genic[rel_e + ext_r]:
+                ext_r = 0
+            ws, we = rel_s - ext_l, rel_e + ext_r
+            before = current[ws:we].copy()
+            fp = np.arange(chunk_cs + ws, chunk_cs + we)
+            labels[fp // T, fp % T] = chunk_lbl[ws:we]
+            gene_to_left = bool(genic[0]) and self._leading_true(genic[:rel_s][::-1]) == rel_s
+            gene_to_right = bool(genic[-1]) and self._leading_true(genic[rel_e:]) == actual_len - rel_e
+            if (gene_to_left and chunk_cs > 0) or (gene_to_right and chunk_ce < total_len):
+                at_edge.append((k, chunk_cs + ws, chunk_cs + we, before))
+        return at_edge
+
+    def _patch_spliced_stops(
+        self, labels, nuc, x_one_hot, lstm_out, strand,
+        hmm_frame_reversed=False, segments=None, repredicted=None,
+    ):
+        """Detect transcripts with spliced stops on the flattened labels
+        and re-decode each one with the restrictive HMM. Each span is
+        routed to the smallest cached tile (power of two, bounded by
+        `nss_patch_T_max = seq_len`) that leaves it some flank;
+        the matching HMM is built on first use. Transcripts whose span
+        exceeds `nss_patch_T_max` are left for the end-of-pipeline
+        inframe-stop filter.
+
+        For the bwd strand `labels`/`nuc` are in forward coord but
+        `x_one_hot`/`lstm_out` are in bwd frame (complemented, per-window
+        reversed). Set `hmm_frame_reversed=True`.
+
+        The restrictive HMM may move the start codon upstream of the old
+        one, so the labels written back cover the whole decoded gene, not
+        only the old span (see `_write_chunk_labels`). When that gene
+        reaches the chunk edge, the span is decoded again with the next
+        tile size, up to `nss_patch_T_max`.
+
+        `segments` and `repredicted` are passed to
+        `find_spliced_stop_transcripts`. `segments` lists the flattened
+        (start, end) ranges that are contiguous in the genome, so a
+        transcript is never scanned across neighbouring sequences or
+        padding (None: all rows form one range). `repredicted` lists
+        flattened window boundaries that will be repredicted; transcripts
+        touching one are skipped (None: no skipping).
+
+        Returns the number of patched transcripts.
+        """
+        if labels is None or labels.size == 0:
+            return 0
+        spans = find_spliced_stop_transcripts(
+            labels, nuc, strand=strand, segments=segments, repredicted=repredicted,
+        )
+        if not spans:
+            return 0
+        N, T = labels.shape
+        total_len = N * T
+        # Bucket spans by the tile size that will decode them. Spans
+        # too long to tile are dropped (end-filter handles them).
+        bucketed: dict[int, list] = {}
+        for span in spans:
+            tile_T = self._choose_nss_tile(span.end - span.start)
+            if tile_T is None:
+                continue
+            bucketed.setdefault(tile_T, []).append(span)
+        if not bucketed:
+            return 0
+        flat_x = x_one_hot.reshape(-1, x_one_hot.shape[-1])
+        flat_lstm = lstm_out.reshape(-1, lstm_out.shape[-1])
+        patched = sum(len(bucket) for bucket in bucketed.values())
+        # Smallest tile first. A span whose decoded gene reaches the chunk
+        # edge is queued again for the next tile size, so the loop ends
+        # once every gene fits or the largest tile is reached.
+        while bucketed:
+            tile_T = min(bucketed)
+            bucket_spans = bucketed.pop(tile_T)
+            predict_fn = self._get_nss_hmm(tile_T)
+            cx, cl, bounds = self._extract_tx_chunks(
+                bucket_spans, flat_x, flat_lstm, T, total_len, tile_T,
+                hmm_frame_reversed,
+            )
+            labels_24 = self._run_nss_batched(cx, cl, predict_fn)
+            labels_15 = self._nss_state_map[labels_24]
+            at_edge = self._write_chunk_labels(
+                labels, labels_15, bounds, T, hmm_frame_reversed,
+            )
+            bigger = self._next_nss_tile(tile_T)
+            if bigger is not None:
+                for k, ws, we, before in at_edge:
+                    fp = np.arange(ws, we)
+                    labels[fp // T, fp % T] = before
+                    bucketed.setdefault(bigger, []).append(bucket_spans[k])
+        return patched

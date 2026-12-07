@@ -1,9 +1,12 @@
-# ROCm variant of the Tiberius image for AMD GPUs. Analogous to Dockerfile
-# (NVIDIA NGC): TensorFlow, Tiberius and its Python packages only. Evidence
-# tools (miniprot, HISAT2, StringTie, TransDecoder, ...) are in Paludamentum.
+# ROCm variant of the Tiberius image for AMD GPUs. Analogous to
+# docker/Dockerfile (NVIDIA NGC): TensorFlow, Tiberius and its Python packages
+# only. Evidence tools (miniprot, HISAT2, StringTie, TransDecoder, ...) are in
+# Paludamentum.
 #
-# Build from the root of a Tiberius checkout (same layout as Dockerfile):
-#   docker build -f Dockerfile.rocm -t gaiusaugustus/tiberius:<version>-rocm .
+# Built from the checked-out source tree; build context is the repository
+# root (same layout as docker/Dockerfile):
+#   docker/build_push_rocm.sh                 # build + push, tag from pyproject
+#   docker build -f docker/Dockerfile.rocm -t gaiusaugustus/tiberius:<version>-amd .
 #
 # Image targets ROCm 6.4 + tensorflow-rocm 2.18.1 (cp312). If the host driver
 # on your cluster is older, override the base and wheel at build time:
@@ -43,7 +46,7 @@ RUN python3 -m pip install ${TF_ROCM_WHEEL} -f ${TF_ROCM_INDEX}
 RUN python3 -m pip install "keras==3.15.1"
 
 RUN python3 -m pip install --no-deps \
-        "bricks2marble==0.1.1" \
+        "bricks2marble==0.2.0" \
         "hidten==1.0.0" && \
     python3 -m pip install \
         "numpy==1.26.4" \
@@ -63,6 +66,11 @@ RUN cd /opt/Tiberius && \
 
 ENV PATH=${PATH}:/opt/Tiberius/tiberius/
 ENV PATH=${PATH}:/opt/Tiberius/
+
+# The commit the image was built from (set by docker/build_push*.sh).
+ARG TIBERIUS_GIT_COMMIT=unknown
+LABEL org.opencontainers.image.source="https://github.com/Gaius-Augustus/Tiberius" \
+      org.opencontainers.image.revision="${TIBERIUS_GIT_COMMIT}"
 
 RUN python3 -c "import bricks2marble, hidten, Bio, yaml, rich, requests, packaging" && \
     tiberius.py --help > /dev/null && \

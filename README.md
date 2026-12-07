@@ -152,23 +152,38 @@ singularity run --rocm docker://gaiusaugustus/tiberius:amd \
 With Docker:
 ```shell
 docker run --device=/dev/kfd --device=/dev/dri \
-    -v $(pwd):/data gaiusaugustus/tiberius:latest-rocm \
+    -v $(pwd):/data gaiusaugustus/tiberius:amd \
     tiberius.py --genome /data/input.fasta \
     --model_cfg mammalia_softmasking_v2 --out /data/tiberius.gtf
 ```
 
-The image is built from [Dockerfile.rocm](Dockerfile.rocm) (defaults: ROCm
-6.4 + tensorflow-rocm 2.18.1 on cp312). If your cluster's host driver
-requires a different ROCm line, rebuild with `--build-arg BASE_IMAGE=...`,
-`--build-arg TF_ROCM_WHEEL=...`, `--build-arg TF_ROCM_INDEX=...` — see the
-comments at the top of that file.
+The image is built from [docker/Dockerfile.rocm](docker/Dockerfile.rocm)
+(defaults: ROCm 6.4 + tensorflow-rocm 2.18.1 on cp312). If your cluster's
+host driver requires a different ROCm line, rebuild with
+`--build-arg BASE_IMAGE=...`, `--build-arg TF_ROCM_WHEEL=...`,
+`--build-arg TF_ROCM_INDEX=...` — see the comments at the top of that file.
+
+### Building Singularity / Docker Images
+
+[docker/build_push.sh](docker/build_push.sh) builds the NVIDIA image from
+[docker/Dockerfile](docker/Dockerfile) and
+[docker/build_push_rocm.sh](docker/build_push_rocm.sh) the AMD image from
+[docker/Dockerfile.rocm](docker/Dockerfile.rocm).
+
+```bash
+docker/build_push.sh                 # NVIDIA image
+docker/build_push_rocm.sh            # AMD image
+TAG=dev docker/build_push.sh         # explicit tag
+PUSH=0 docker/build_push.sh          # build only
+```
+
 
 #### Python Libraries
 
 The following Python libraries are required and installed with `pip install .[from_source]`:
 
-- hidten[tensorflow]
-- bricks2marble[tf]
+- hidten[tensorflow]>=1.0.0
+- bricks2marble[tf]>=0.2.0
 - numpy
 - tensorflow[and-cuda]>=2.17
 - biopython

@@ -499,6 +499,7 @@ def run_tiberius(args):
         else args.parallel_factor
     )
     log_config.append(f"HMM parallel factor: {parallel_factor}")
+    log_config.append(f"Spliced stop reprediction: {not args.no_spliced_stop_reprediction}")
     logging.info("")
     start_time = time.time()
 
@@ -520,6 +521,7 @@ def run_tiberius(args):
         genome=None,
         softmask=softmasking,
         parallel_factor=parallel_factor,
+        spliced_stop_reprediction=not args.no_spliced_stop_reprediction,
     )
 
     pred_gtf.load_model(summary=0)
@@ -557,6 +559,9 @@ def run_tiberius(args):
         clamsa = pred_gtf.load_clamsa_data(clamsa_prefix=clamsa_prefix, seq_names=seq,
                             strand="+", chunk_len=seq_len, pad=True)
 
+    hmm_layer = pred_gtf.gene_pred_hmm_layer
+    state_map = hmm_layer.state_map() if hasattr(hmm_layer, "state_map") else None
+
     b2m.tools.annotate.annotate_genome(
         fasta = Path(genome_path).expanduser(),
         predict_func = predict_fun,
@@ -572,7 +577,8 @@ def run_tiberius(args):
         repredict_func = repred_fun,
         concat_strand_to_reprediction=True,
         log_config=log_config,
-        group_size_limit=args.group_size_limit
+        group_size_limit=args.group_size_limit,
+        state_map=state_map,
     )
 
     if args.id_prefix:

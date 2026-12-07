@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tiberius"
-version = "2.0.8"
+version = "2.1.0"
 authors = [
   { name="Lars Gabriel", email="lgabriel23@gmx.de" },
   { name="Felix Becker", email="beckerfelix94@gmail.com" },
@@ -29,7 +29,7 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest"]
 from_source = [
-  "bricks2marble[tf]",
+  "bricks2marble[tf]>=0.2.0",
   "hidten[tensorflow]>=1.0.0",
   "tensorflow[and-cuda]>=2.17,<2.21",
   "numpy",

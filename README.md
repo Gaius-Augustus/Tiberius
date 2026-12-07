@@ -1,8 +1,10 @@
-![Docker Pulls](https://img.shields.io/docker/pulls/larsgabriel23/tiberius)
+![Docker Pulls](https://img.shields.io/docker/pulls/gaiusaugustus/tiberius)
+
+⚠️ The evidence pipeline has been extended and migrated to [Paludamentum](https://github.com/Gaius-Augustus/Paludamentum)
 
 ⚠️ **New Web server available:** [https://bioinf.uni-greifswald.de/tiberius](https://bioinf.uni-greifswald.de/tiberius)
 
-### ⚠️ Important Update Tiberius 2.0.0 — April 2026
+⚠️ Important Update Tiberius 2.0.0 — April 2026
 - **Tiberius models for many new clades are now available.**
 - **Runtime has been reduced by 30%.**
 
@@ -15,7 +17,7 @@ For more information, see the Tiberius clade training [preprint](https://doi.org
 Tiberius is a deep learning-based *ab initio* gene structure prediction tool that end-to-end integrates convolutional
 and long short-term memory layers with a differentiable HMM layer. It can be used to predict gene structures from **genomic sequences only** (*ab initio*), while matching the accuracy of tools that use extrinsic evidence.
 
-⚠️ Coming soon: [Paludamentum](https://github.com/Gaius-Augustus/Paludamentum) runs Tiberius in a Nextflow pipeline that parallelizes it over several GPUs and generates highly precise gene structures from extrinsic evidence, which are then combined with the Tiberius *ab initio* predictions.
+[Paludamentum](https://github.com/Gaius-Augustus/Paludamentum) runs Tiberius in a Nextflow pipeline that parallelizes it over several GPUs and generates highly precise gene structures from extrinsic evidence, which are then combined with the Tiberius *ab initio* predictions.
 
 > **Core libraries.** Much of Tiberius's core: sequence and annotation data structures, FASTA/GTF I/O, pre- and postprocessing for the models and the differentiable HMM layer is implemented in two separat libraries:
 > - [**bricks2marble**](https://github.com/Gaius-Augustus/bricks2marble) — nucleotide/annotation structures, pre- and postprocessing for DL gene-prediction models.
@@ -110,14 +112,14 @@ The image tag used by `--singularity` is pinned in the launcher and cached as `s
 
 ### Option B: Using Docker
 
-If you have root access (or are in the `docker` group), you can use the Docker image directly. The image includes TensorFlow with GPU support and all external tools of the [Paludamentum](https://github.com/Gaius-Augustus/Paludamentum) evidence pipeline, which runs its tools in this image.
+If you have root access (or are in the `docker` group), you can use the Docker image directly. The image includes TensorFlow with GPU support and Tiberius. The tools of the [Paludamentum](https://github.com/Gaius-Augustus/Paludamentum) evidence pipeline are in Paludamentum's own image.
 
 ```shell
 # Pull the image
-docker pull larsgabriel23/tiberius:latest
+docker pull gaiusaugustus/tiberius:latest
 
 # Run Tiberius (with GPU access)
-docker run --gpus all -v $(pwd):/data larsgabriel23/tiberius:latest \
+docker run --gpus all -v $(pwd):/data gaiusaugustus/tiberius:latest \
     python /opt/Tiberius/tiberius.py --genome /data/genome.fasta \
     --model_cfg mammalia_softmasking_v2 --out /data/tiberius.gtf
 ```
@@ -134,12 +136,39 @@ pip install .[from_source]
 **Note:**
 If TensorFlow is *not* installed beforehand, `pip install .[from_source]` installs the latest available TensorFlow version.
 
+### Option D: AMD GPUs (ROCm)
+
+A separate ROCm image is published for AMD GPUs:
+`gaiusaugustus/tiberius:amd`. The `--singularity` launcher is
+NVIDIA-only, so AMD users invoke the container directly.
+
+With Apptainer / Singularity:
+```shell
+singularity run --rocm docker://gaiusaugustus/tiberius:amd \
+    tiberius.py --genome input.fasta \
+    --model_cfg insecta --out tiberius.gff3
+```
+
+With Docker:
+```shell
+docker run --device=/dev/kfd --device=/dev/dri \
+    -v $(pwd):/data gaiusaugustus/tiberius:latest-rocm \
+    tiberius.py --genome /data/input.fasta \
+    --model_cfg mammalia_softmasking_v2 --out /data/tiberius.gtf
+```
+
+The image is built from [Dockerfile.rocm](Dockerfile.rocm) (defaults: ROCm
+6.4 + tensorflow-rocm 2.18.1 on cp312). If your cluster's host driver
+requires a different ROCm line, rebuild with `--build-arg BASE_IMAGE=...`,
+`--build-arg TF_ROCM_WHEEL=...`, `--build-arg TF_ROCM_INDEX=...` — see the
+comments at the top of that file.
+
 #### Python Libraries
 
 The following Python libraries are required and installed with `pip install .[from_source]`:
 
 - hidten[tensorflow]>=1.0.0
-- bricks2marble[tf]
+- bricks2marble[tf]>=0.2.0
 - numpy
 - tensorflow[and-cuda]>=2.17
 - biopython
@@ -225,7 +254,7 @@ paludamentum --nf_config slurm_generic --genome input.fasta --model_cfg diatoms
 paludamentum --params_yaml params.yaml --nf_config slurm_generic
 ```
 
-The outputs (`tiberius_evidence.gff3`, `tiberius_evidence_proteins.fa`, `tiberius_ab_initio.gff3`), the parameters and the cluster configuration are documented in the Paludamentum repository. The Tiberius Docker image contains the tools of the pipeline, so no further installation is needed.
+The outputs (`tiberius_evidence.gff3`, `tiberius_evidence_proteins.fa`, `tiberius_ab_initio.gff3`), the parameters and the cluster configuration are documented in the Paludamentum repository. Paludamentum runs Tiberius in the Tiberius image and its evidence tools in its own image, so no further installation is needed.
 
 ### Running Tiberius with evolutionary information
 To run Tiberius in *de novo* mode, evolutionary information data has to be generated with ClaMSA. See [docs/clamsa_data.md](docs/clamsa_data.md) for instructions on how to generate the data. Afterwards, you should have a directory with files named `$clamsa/{prefix}{seq_name}.npz` for each sequence of your FASTA file. You can then run Tiberius with the `--clamsa` argument. Note that your genome has to be softmasked for this mode and that you have to use different training weights than in *ab initio* mode. You can download the model weights from [https://bioinf.uni-greifswald.de/bioinf/tiberius/models/tiberius_denovo_weights_v2.tar.gz](https://bioinf.uni-greifswald.de/bioinf/tiberius/models/tiberius_denovo_weights_v2.tar.gz). Or you can provide Tiberius with the model configuration file `model_cfg/mammalia_clamsa_v2.yaml`

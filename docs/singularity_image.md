@@ -110,19 +110,20 @@ every `--singularity` invocation, independent of the cache state.
 
 #### Release checklist (publishing a new image)
 
-1. Build and tag the image with a semver tag (no leading `v`):
-   ```shell
-   docker build -t gaiusaugustus/tiberius:2.1.0 .
-   docker push gaiusaugustus/tiberius:2.1.0
-   ```
-   Optionally also retag and push `:latest` for Docker users — the
-   launcher does not consume `:latest`, but the README's Docker example
-   does.
-2. Bump `SINGULARITY_IMAGE_VERSION` in [`tiberius.py`](../tiberius.py).
-3. Commit the bump in the same PR as any code changes that depend on the
-   new image. The image and the launcher version that uses it should land
+1. Bump `version` in [`pyproject.toml`](../pyproject.toml);
+   `SINGULARITY_IMAGE_VERSION` in [`tiberius.py`](../tiberius.py) is read
+   from it. Commit the bump in the same PR as any code changes that depend
+   on the new image, so the image and the launcher that uses it land
    together.
-4. Cut the Tiberius release.
+2. After the merge, build and push the image from `main`:
+   ```shell
+   docker/build_push.sh          # tags <version> (no leading v) and latest
+   docker/build_push_rocm.sh     # AMD image: <version>-amd and amd
+   ```
+   The launcher pulls `<version>`; the README's Docker examples use
+   `:latest` and `:amd`. The `-amd` tags are not semver-shaped, so the
+   launcher's version check ignores them.
+3. Cut the Tiberius release.
 
 After step 1, users still on the old launcher will see the
 `[WARNING] A newer Singularity image is available: 2.1.0 ...` message and
@@ -167,5 +168,9 @@ The stub will be removed; only the pinned `.sif` survives.
   `run_tiberius_in_singularity`.
 - [`tiberius/tiberius_args.py`](../tiberius/tiberius_args.py) —
   `--singularity` and `--cleanup_old_singularity_images` flag definitions.
-- [`Dockerfile`](../Dockerfile) — image build recipe; tag and push with the
-  semver constant defined above.
+- [`docker/Dockerfile`](../docker/Dockerfile) — image build recipe;
+  [`docker/build_push.sh`](../docker/build_push.sh) builds it, tags it with
+  the version from `pyproject.toml` and pushes it.
+- [`docker/Dockerfile.rocm`](../docker/Dockerfile.rocm) and
+  [`docker/build_push_rocm.sh`](../docker/build_push_rocm.sh) — the same for
+  the AMD (ROCm) image.
